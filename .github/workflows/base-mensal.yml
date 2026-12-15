@@ -40,6 +40,8 @@ jobs:
       estab: ${{ steps.l.outputs.estab }}
       empresas: ${{ steps.l.outputs.empresas }}
       simples: ${{ steps.l.outputs.simples }}
+      grandes: ${{ steps.l.outputs.grandes }}
+      partes: ${{ steps.l.outputs.partes }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -53,6 +55,8 @@ jobs:
           echo "empresas=$(jq -c .empresas lista.json)" >> "$GITHUB_OUTPUT"
           echo "simples=$(jq -r '.simples[0]' lista.json)" >> "$GITHUB_OUTPUT"
           echo "municipios=$(jq -r '.municipios[0]' lista.json)" >> "$GITHUB_OUTPUT"
+          echo "grandes=$(jq -c .grandes lista.json)" >> "$GITHUB_OUTPUT"
+          echo "partes=$(jq -c .partes lista.json)" >> "$GITHUB_OUTPUT"
       - name: Já existe lista deste mês?
         id: novo
         env:
@@ -85,9 +89,45 @@ jobs:
         if: steps.novo.outputs.pular != 'true'
         with: { name: mapa, path: mapa.json, retention-days: 1 }
 
-  estab:
+  # Arquivos grandes (o Estabelecimentos0 tem mais de 2 GB) em partes de ~200 MB, cada uma
+  # num job: o firewall da Receita recusa pedaços quando um mesmo computador baixa demais.
+  partes:
     needs: listar
-    if: needs.listar.outputs.pular != 'true'
+    if: needs.listar.outputs.pular != 'true' && needs.listar.outputs.partes != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      max-parallel: 12
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.listar.outputs.partes) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Retomar download parado
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            parte-${{ matrix.parte }}.bin
+            parte-${{ matrix.parte }}.bin.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ matrix.parte }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ matrix.parte }}-
+      - run: python -m pipeline.etapas baixar_parte "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" ${{ matrix.inicio }} ${{ matrix.fim }} "parte-${{ matrix.parte }}.bin"
+      - name: Guardar o que já baixou
+        if: failure()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            parte-${{ matrix.parte }}.bin
+            parte-${{ matrix.parte }}.bin.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ matrix.parte }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v6
+        with: { name: "parte-${{ matrix.arquivo }}-${{ matrix.parte }}", path: "parte-${{ matrix.parte }}.bin", retention-days: 1, compression-level: 0 }
+
+  estab:
+    needs: [listar, partes]
+    if: always() && needs.listar.result == 'success' && needs.listar.outputs.pular != 'true' && needs.partes.result != 'failure' && needs.partes.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:
@@ -101,7 +141,14 @@ jobs:
         with: { python-version: "3.12" }
       - uses: actions/download-artifact@v7
         with: { name: mapa }
+      - name: Juntar as partes (arquivo grande)
+        if: contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
+        uses: actions/download-artifact@v7
+        with: { pattern: "parte-${{ matrix.arquivo }}-*", path: partes }
+      - if: contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
+        run: python -m pipeline.etapas juntar partes dados.zip
       - name: Retomar download parado
+        if: ${{ !contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo) }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -110,11 +157,12 @@ jobs:
           key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-
       - run: |
-          python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" dados.zip
+          [ -f dados.zip ] && [ ! -f dados.zip.pedacos.json ] && [ "${{ contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo) }}" = "true" ] \
+            || python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" dados.zip
           mv dados.zip "${{ matrix.arquivo }}"
           python -m pipeline.etapas estab "${{ matrix.arquivo }}" mapa.json work
       - name: Guardar o que já baixou
-        if: failure()
+        if: failure() && !contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
         uses: actions/cache/save@v4
         with:
           path: |
@@ -138,7 +186,8 @@ jobs:
         with: { name: basicos, path: basicos.txt, retention-days: 1 }
 
   empresas:
-    needs: [listar, basicos]
+    needs: [listar, basicos, partes]
+    if: always() && needs.listar.result == 'success' && needs.listar.outputs.pular != 'true' && needs.partes.result != 'failure' && needs.partes.result != 'cancelled' && needs.basicos.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:
@@ -152,7 +201,14 @@ jobs:
         with: { python-version: "3.12" }
       - uses: actions/download-artifact@v7
         with: { name: basicos }
+      - name: Juntar as partes (arquivo grande)
+        if: contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
+        uses: actions/download-artifact@v7
+        with: { pattern: "parte-${{ matrix.arquivo }}-*", path: partes }
+      - if: contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
+        run: python -m pipeline.etapas juntar partes dados.zip
       - name: Retomar download parado
+        if: ${{ !contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo) }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -161,11 +217,12 @@ jobs:
           key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-
       - run: |
-          python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" dados.zip
+          [ -f dados.zip ] && [ ! -f dados.zip.pedacos.json ] && [ "${{ contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo) }}" = "true" ] \
+            || python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" dados.zip
           mkdir -p work
           python -m pipeline.etapas empresas dados.zip basicos.txt "work/empresas_${{ matrix.arquivo }}.csv.gz"
       - name: Guardar o que já baixou
-        if: failure()
+        if: failure() && !contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
         uses: actions/cache/save@v4
         with:
           path: |
@@ -176,7 +233,8 @@ jobs:
         with: { name: "emp-${{ matrix.arquivo }}", path: work/, retention-days: 1 }
 
   simples:
-    needs: [listar, basicos]
+    needs: [listar, basicos, partes]
+    if: always() && needs.listar.result == 'success' && needs.listar.outputs.pular != 'true' && needs.partes.result != 'failure' && needs.partes.result != 'cancelled' && needs.basicos.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -185,7 +243,14 @@ jobs:
         with: { python-version: "3.12" }
       - uses: actions/download-artifact@v7
         with: { name: basicos }
+      - name: Juntar as partes (arquivo grande)
+        if: contains(fromJson(needs.listar.outputs.grandes), needs.listar.outputs.simples)
+        uses: actions/download-artifact@v7
+        with: { pattern: "parte-${{ needs.listar.outputs.simples }}-*", path: partes }
+      - if: contains(fromJson(needs.listar.outputs.grandes), needs.listar.outputs.simples)
+        run: python -m pipeline.etapas juntar partes dados.zip
       - name: Retomar download parado
+        if: ${{ !contains(fromJson(needs.listar.outputs.grandes), needs.listar.outputs.simples) }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -194,11 +259,12 @@ jobs:
           key: rf-${{ needs.listar.outputs.mes }}-simples-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rf-${{ needs.listar.outputs.mes }}-simples-
       - run: |
-          python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ needs.listar.outputs.simples }}" dados.zip
+          [ -f dados.zip ] && [ ! -f dados.zip.pedacos.json ] && [ "${{ contains(fromJson(needs.listar.outputs.grandes), needs.listar.outputs.simples) }}" = "true" ] \
+            || python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ needs.listar.outputs.simples }}" dados.zip
           mkdir -p work
           python -m pipeline.etapas simples dados.zip basicos.txt work/simples.csv.gz
       - name: Guardar o que já baixou
-        if: failure()
+        if: failure() && !contains(fromJson(needs.listar.outputs.grandes), needs.listar.outputs.simples)
         uses: actions/cache/save@v4
         with:
           path: |

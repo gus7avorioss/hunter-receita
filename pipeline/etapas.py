@@ -58,12 +58,22 @@ def cmd_listar():
     mes = os.environ.get("RF_MES") or rf.mes_mais_recente()
     arqs = rf.arquivos_do_mes(mes)
     grupo = lambda p: sorted(n for n in arqs if n.lower().startswith(p))
+    # Arquivo grande é baixado em partes, cada uma num job (outro computador do GitHub):
+    # o firewall da Receita passa a recusar pedaços quando um mesmo IP baixa demais.
+    limite = int(float(os.environ.get("RF_PARTE_MB") or 200) * 1e6)
+    trechos, grandes = [], []
+    for nome in sorted(arqs):
+        tam = arqs[nome] or 0
+        if tam > limite * 1.5 and not nome.lower().startswith("municipios"):
+            grandes.append(nome)
+            for n, (a, b) in enumerate(rf.partes(tam, limite)):
+                trechos.append({"arquivo": nome, "parte": f"{n:03d}", "inicio": a, "fim": b})
     print(json.dumps({"mes": mes, "estabelecimentos": grupo("estabelecimentos"),
                       "empresas": grupo("empresas"), "simples": grupo("simples"),
-                      "municipios": grupo("municipios")}))
+                      "municipios": grupo("municipios"), "grandes": grandes, "partes": trechos}))
 
 
-def cmd_baixar(mes, nome, destino, rodadas=3):
+def cmd_baixar(mes, nome, destino, rodadas=3, inicio=None, fim=None):
     """Se um pedaço teimar em falhar, espera e retoma de onde parou (o que já baixou fica).
     RF_PRAZO_MIN (minutos) limita o tempo total: passou disso, salva o progresso e falha,
     para o job não gastar horas de GitHub Actions esperando a Receita. Rodar de novo
@@ -73,7 +83,8 @@ def cmd_baixar(mes, nome, destino, rodadas=3):
     prazo = time.time() + minutos * 60 if minutos else None
     for rodada in range(1, rodadas + 1):
         try:
-            rf.baixar(mes, nome, destino, log=lambda m: print(m, flush=True), prazo=prazo)
+            rf.baixar(mes, nome, destino, log=lambda m: print(m, flush=True), prazo=prazo,
+                     trecho=(int(inicio), int(fim)) if inicio is not None else None)
             return
         except rf.PrazoEsgotado:
             print(f"::error::{nome}: a Receita está lenta e o prazo de {minutos:.0f} min acabou. "
@@ -84,6 +95,24 @@ def cmd_baixar(mes, nome, destino, rodadas=3):
                 raise
             print(f"download interrompido ({e}); retomando em 3 min (rodada {rodada + 1} de {rodadas})", flush=True)
             time.sleep(180)
+
+
+def cmd_baixar_parte(mes, nome, inicio, fim, destino):
+    cmd_baixar(mes, nome, destino, inicio=inicio, fim=fim)
+
+
+def cmd_juntar(pasta, destino):
+    """Junta as partes (parte-000.bin, parte-001.bin...) de volta no arquivo original."""
+    nomes = sorted(glob.glob(os.path.join(pasta, "**", "parte-*.bin"), recursive=True),
+                   key=os.path.basename)
+    if not nomes:
+        raise SystemExit(f"nenhuma parte em {pasta}")
+    with open(destino, "wb") as saida:
+        for n in nomes:
+            with open(n, "rb") as f:
+                while bloco := f.read(16 * 1024 * 1024):
+                    saida.write(bloco)
+    print(f"{destino}: {len(nomes)} partes, {os.path.getsize(destino)/1e6:.0f} MB", flush=True)
 
 
 # ------------------------------------------------------------------ mapa de municípios

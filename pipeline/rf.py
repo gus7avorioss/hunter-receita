@@ -71,6 +71,12 @@ def mes_mais_recente():
     return meses[-1]
 
 
+def partes(tamanho, por_parte):
+    """Divide [0, tamanho) em trechos de até por_parte bytes, alinhados ao tamanho do pedaço."""
+    por_parte = max(PEDACO, por_parte // PEDACO * PEDACO)
+    return [(i, min(i + por_parte, tamanho)) for i in range(0, tamanho, por_parte)]
+
+
 def arquivos_do_mes(mes):
     return {n: t for n, t in listar(mes + "/") if n.lower().endswith(".zip")}
 
@@ -102,12 +108,18 @@ def tamanho_remoto(url, log=print, tentativas=12, prazo=None):
             time.sleep(espera)
 
 
-def baixar(mes, nome, destino, tamanho=None, log=print, prazo=None):
+def baixar(mes, nome, destino, tamanho=None, log=print, prazo=None, trecho=None):
     """Baixa um arquivo em pedaços paralelos, retomando se for interrompido.
     prazo (horário em segundos, time.time()): passou dele, para de pedir pedaços novos,
-    grava o progresso e levanta PrazoEsgotado, em vez de ficar horas esperando a Receita."""
+    grava o progresso e levanta PrazoEsgotado, em vez de ficar horas esperando a Receita.
+    trecho (inicio, fim): baixa só esses bytes do arquivo (fim exclusivo), para dividir um
+    arquivo grande entre vários jobs; o destino fica com fim - inicio bytes."""
     url = f"{BASE}{mes}/{urllib.request.quote(nome)}"
-    if tamanho is None:
+    base = 0
+    if trecho:
+        base, fim_trecho = trecho
+        tamanho = fim_trecho - base
+    elif tamanho is None:
         tamanho = tamanho_remoto(url, log, prazo=prazo)
     estado = destino + ".pedacos.json"
     feitos = set(json.load(open(estado))) if os.path.exists(estado) else set()
@@ -128,7 +140,7 @@ def baixar(mes, nome, destino, tamanho=None, log=print, prazo=None):
                 parar.set()
                 raise PrazoEsgotado(f"{nome}: prazo do job esgotado")
             try:
-                with _req(url, headers={"Range": f"bytes={inicio}-{fim}"}, timeout=300) as r:
+                with _req(url, headers={"Range": f"bytes={base + inicio}-{base + fim}"}, timeout=300) as r:
                     dados = r.read()
                 if len(dados) != fim - inicio + 1:
                     # resposta curta costuma ser uma página de erro do servidor: mostra o começo dela
