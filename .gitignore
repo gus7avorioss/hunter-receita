@@ -1,0 +1,7 @@
+__pycache__/
+*.zip
+*.pedacos.json
+work/
+saida/
+.wrangler/
+node_modules/

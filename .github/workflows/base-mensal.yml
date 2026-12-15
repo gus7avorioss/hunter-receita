@@ -1,0 +1,242 @@
+name: Base mensal da Receita
+
+# Todo dia 20 às 02h41 de Brasília (05h41 UTC), de madrugada, quando o servidor da Receita
+# está mais tranquilo; a Receita costuma publicar a base do mês na primeira quinzena.
+# Na rodada agendada, se o mês mais recente já foi processado, nada é baixado.
+# Manualmente (Actions → "Base mensal da Receita" → Run workflow) sempre roda.
+#
+# Este repositório é público só para a rodada não gastar minutos do GitHub Actions
+# (repositório público não tem limite). Aqui só há o código que baixa e filtra os dados
+# abertos da Receita. O app Hunter, os usuários e a lista ICP ficam no repositório privado
+# e no banco D1; a chave do Cloudflare fica nos Secrets e não aparece nos logs.
+#
+# Cada download tem no máximo RF_PRAZO_MIN minutos. Se a Receita travar, o job falha,
+# o que já baixou fica guardado no cache e "Re-run failed jobs" continua de onde parou.
+on:
+  schedule:
+    - cron: "41 5 20 * *"
+  workflow_dispatch:
+    inputs:
+      mes:
+        description: "Mês da base (AAAA-MM). Vazio = o mais recente."
+        required: false
+
+permissions:
+  contents: read
+  actions: write   # só para reativar o agendamento (GitHub desliga após 60 dias sem commits)
+
+env:
+  RF_MES: ${{ inputs.mes }}
+  RF_CONEXOES: "6"        # conexões por job; o servidor da Receita bloqueia IP com conexões demais
+  RF_PRAZO_MIN: "40"      # tempo máximo de cada download
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  listar:
+    runs-on: ubuntu-latest
+    outputs:
+      pular: ${{ steps.novo.outputs.pular }}
+      mes: ${{ steps.l.outputs.mes }}
+      estab: ${{ steps.l.outputs.estab }}
+      empresas: ${{ steps.l.outputs.empresas }}
+      simples: ${{ steps.l.outputs.simples }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - id: l
+        run: |
+          python -m pipeline.etapas listar > lista.json
+          cat lista.json
+          echo "mes=$(jq -r .mes lista.json)" >> "$GITHUB_OUTPUT"
+          echo "estab=$(jq -c .estabelecimentos lista.json)" >> "$GITHUB_OUTPUT"
+          echo "empresas=$(jq -c .empresas lista.json)" >> "$GITHUB_OUTPUT"
+          echo "simples=$(jq -r '.simples[0]' lista.json)" >> "$GITHUB_OUTPUT"
+          echo "municipios=$(jq -r '.municipios[0]' lista.json)" >> "$GITHUB_OUTPUT"
+      - name: Já existe lista deste mês?
+        id: novo
+        env:
+          MES: ${{ steps.l.outputs.mes }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "pular=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          atual=$(npx --yes wrangler@3 d1 execute prospeccao --remote --json \
+            --command "SELECT valor FROM base_info WHERE chave = 'mes_base'" 2>/dev/null \
+            | jq -r '.[0].results[0].valor // empty' || true)
+          if [ "$atual" = "$MES" ]; then
+            echo "pular=true" >> "$GITHUB_OUTPUT"
+            echo "A base de $MES já está no Hunter e a Receita ainda não publicou mês novo. Nada a fazer." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "pular=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Manter o agendamento ativo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/base-mensal.yml/enable" || true
+      - name: Mapa de municípios (Receita → IBGE → mesorregião)
+        if: steps.novo.outputs.pular != 'true'
+        run: |
+          python -m pipeline.etapas baixar "${{ steps.l.outputs.mes }}" "${{ steps.l.outputs.municipios }}" Municipios.zip
+          python -m pipeline.etapas mapa Municipios.zip mapa.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: steps.novo.outputs.pular != 'true'
+        with: { name: mapa, path: mapa.json, retention-days: 1 }
+
+  estab:
+    needs: listar
+    if: needs.listar.outputs.pular != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      max-parallel: 5
+      fail-fast: false
+      matrix:
+        arquivo: ${{ fromJson(needs.listar.outputs.estab) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v7
+        with: { name: mapa }
+      - name: Retomar download parado
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-
+      - run: |
+          python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" dados.zip
+          mv dados.zip "${{ matrix.arquivo }}"
+          python -m pipeline.etapas estab "${{ matrix.arquivo }}" mapa.json work
+      - name: Guardar o que já baixou
+        if: failure()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v6
+        with: { name: "estab-${{ matrix.arquivo }}", path: work/, retention-days: 1 }
+
+  basicos:
+    needs: estab
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v7
+        with: { pattern: "estab-*", path: work, merge-multiple: true }
+      - run: python -m pipeline.etapas basicos work basicos.txt
+      - uses: actions/upload-artifact@v6
+        with: { name: basicos, path: basicos.txt, retention-days: 1 }
+
+  empresas:
+    needs: [listar, basicos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      max-parallel: 5
+      fail-fast: false
+      matrix:
+        arquivo: ${{ fromJson(needs.listar.outputs.empresas) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v7
+        with: { name: basicos }
+      - name: Retomar download parado
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-
+      - run: |
+          python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" dados.zip
+          mkdir -p work
+          python -m pipeline.etapas empresas dados.zip basicos.txt "work/empresas_${{ matrix.arquivo }}.csv.gz"
+      - name: Guardar o que já baixou
+        if: failure()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v6
+        with: { name: "emp-${{ matrix.arquivo }}", path: work/, retention-days: 1 }
+
+  simples:
+    needs: [listar, basicos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v7
+        with: { name: basicos }
+      - name: Retomar download parado
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-simples-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rf-${{ needs.listar.outputs.mes }}-simples-
+      - run: |
+          python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ needs.listar.outputs.simples }}" dados.zip
+          mkdir -p work
+          python -m pipeline.etapas simples dados.zip basicos.txt work/simples.csv.gz
+      - name: Guardar o que já baixou
+        if: failure()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-simples-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v6
+        with: { name: simples, path: work/, retention-days: 1 }
+
+  montar:
+    needs: [listar, empresas, simples]
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v7
+        with: { path: work, merge-multiple: true }
+      - run: python -m pipeline.etapas montar work work/mapa.json "${{ needs.listar.outputs.mes }}" saida
+      - run: cat saida/resumo.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with: { name: "leads-${{ needs.listar.outputs.mes }}", path: saida/, retention-days: 1 }
+      - name: Carregar no banco (D1)
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        run: |
+          # garante as tabelas (comandos "IF NOT EXISTS": pode rodar todo mês sem estragar nada)
+          for m in migrations/0*.sql; do
+            echo "migration $m"
+            if ! saida=$(npx --yes wrangler@3 d1 execute prospeccao --remote --file "$m" 2>&1); then
+              echo "$saida" | grep -q "duplicate column name" && echo "  já aplicada" || { echo "$saida"; exit 1; }
+            fi
+          done
+          for f in saida/carga_*.sql; do
+            echo "carregando $f"
+            npx --yes wrangler@3 d1 execute prospeccao --remote --file "$f"
+          done
+          # a lista ICP importada no app volta a valer sobre a base nova (nota, fila e marca ICP)
+          npx --yes wrangler@3 d1 execute prospeccao --remote --file migrations/aplicar_icp.sql

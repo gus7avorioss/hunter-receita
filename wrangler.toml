@@ -1,0 +1,9 @@
+# Só para a rodada mensal achar o banco D1 "prospeccao" pelo nome.
+# O acesso depende do segredo CLOUDFLARE_API_TOKEN, guardado em Settings → Secrets do GitHub.
+name = "hunter-receita"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "prospeccao"
+database_id = "91aba326-128a-4d36-83a4-e36c363c1424"
