@@ -284,8 +284,15 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
+      # só os resultados de cada etapa; as partes brutas dos arquivos grandes ficam de fora
       - uses: actions/download-artifact@v7
-        with: { path: work, merge-multiple: true }
+        with: { pattern: "estab-*", path: work, merge-multiple: true }
+      - uses: actions/download-artifact@v7
+        with: { pattern: "emp-*", path: work, merge-multiple: true }
+      - uses: actions/download-artifact@v7
+        with: { name: simples, path: work }
+      - uses: actions/download-artifact@v7
+        with: { name: mapa, path: work }
       - run: python -m pipeline.etapas montar work work/mapa.json "${{ needs.listar.outputs.mes }}" saida
       - run: cat saida/resumo.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
