@@ -1,0 +1,39 @@
+name: Avisos de prazo do Ploomes
+
+# Dias úteis às 07h47 de Brasília (10h47 UTC): o Hunter manda aviso no celular para quem tem
+# conta vencida ou nos últimos 2 dias do prazo da franquia, e o resumo do time para a gestão.
+# Quem recebe: só quem tocou em "Ativar avisos" no Hunter. Sem custo (repositório público).
+on:
+  schedule:
+    - cron: "47 10 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write   # só para reativar o agendamento (GitHub desliga após 60 dias sem commits)
+
+jobs:
+  avisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      HUNTER_URL: https://hunterbh.pages.dev
+    steps:
+      - uses: actions/checkout@v6
+      - name: Disparar avisos
+        run: |
+          # senha de uso único: gravada no banco do Hunter só para este disparo (vale 10 min)
+          token=$(openssl rand -hex 24)
+          npx --yes wrangler@3 d1 execute prospeccao --remote \
+            --command "INSERT OR REPLACE INTO base_info (chave, valor) VALUES ('push_gatilho', '${token}|$(date -u +%Y-%m-%dT%H:%M:%SZ)')" > /dev/null
+          resp=$(curl -sS -X POST "$HUNTER_URL/api/push/disparar" -H "content-type: application/json" -d "{\"token\":\"${token}\"}")
+          echo "$resp"
+          echo "Resultado: $resp" >> "$GITHUB_STEP_SUMMARY"
+          echo "$resp" | grep -q '"pessoas"'
+      - name: Manter o agendamento ativo
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/avisos-diarios.yml/enable" || true
