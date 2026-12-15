@@ -335,7 +335,8 @@ def _gerar_sql(leads, mes, saida, por_arquivo=5000):
                 f.write(f"INSERT OR REPLACE INTO leads ({','.join(CAMPOS_LEAD)}) VALUES "
                         f"({','.join(_sql(l[k]) for k in CAMPOS_LEAD)});\n")
     with open(os.path.join(saida, "carga_zz_final.sql"), "w") as f:
-        f.write(f"DELETE FROM leads WHERE mes_base <> {_sql(mes)};\n")
+        # empresas incluídas à mão pelo administrador ficam mesmo sem aparecer na base do mês
+        f.write(f"DELETE FROM leads WHERE mes_base <> {_sql(mes)} AND cnpj_basico NOT IN (SELECT cnpj_basico FROM inclusoes_manuais);\n")
         f.write(f"INSERT OR REPLACE INTO base_info (chave, valor) VALUES ('mes_base', {_sql(mes)});\n")
         # números do painel e listas de filtros são recalculados pelo app na próxima visita
         f.write("DELETE FROM base_info WHERE chave LIKE 'resumo:%' OR chave LIKE 'filtros:%';\n")
