@@ -40,6 +40,7 @@ jobs:
       estab: ${{ steps.l.outputs.estab }}
       empresas: ${{ steps.l.outputs.empresas }}
       simples: ${{ steps.l.outputs.simples }}
+      socios: ${{ steps.l.outputs.socios }}
       grandes: ${{ steps.l.outputs.grandes }}
       partes: ${{ steps.l.outputs.partes }}
     steps:
@@ -54,6 +55,7 @@ jobs:
           echo "estab=$(jq -c .estabelecimentos lista.json)" >> "$GITHUB_OUTPUT"
           echo "empresas=$(jq -c .empresas lista.json)" >> "$GITHUB_OUTPUT"
           echo "simples=$(jq -r '.simples[0]' lista.json)" >> "$GITHUB_OUTPUT"
+          echo "socios=$(jq -c '.socios // []' lista.json)" >> "$GITHUB_OUTPUT"
           echo "municipios=$(jq -r '.municipios[0]' lista.json)" >> "$GITHUB_OUTPUT"
           echo "grandes=$(jq -c .grandes lista.json)" >> "$GITHUB_OUTPUT"
           echo "partes=$(jq -c .partes lista.json)" >> "$GITHUB_OUTPUT"
@@ -232,6 +234,54 @@ jobs:
       - uses: actions/upload-artifact@v6
         with: { name: "emp-${{ matrix.arquivo }}", path: work/, retention-days: 1 }
 
+
+  # sócios e administradores (quadro societário): opcional; se falhar, a lista sai sem atualizar os sócios
+  socios:
+    needs: [listar, basicos, partes]
+    if: always() && needs.listar.result == 'success' && needs.listar.outputs.pular != 'true' && needs.partes.result != 'failure' && needs.partes.result != 'cancelled' && needs.basicos.result == 'success' && needs.listar.outputs.socios != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      max-parallel: 4
+      fail-fast: false
+      matrix:
+        arquivo: ${{ fromJson(needs.listar.outputs.socios) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v7
+        with: { name: basicos }
+      - name: Juntar as partes (arquivo grande)
+        if: contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
+        uses: actions/download-artifact@v7
+        with: { pattern: "parte-${{ matrix.arquivo }}-*", path: partes }
+      - if: contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
+        run: python -m pipeline.etapas juntar partes dados.zip
+      - name: Retomar download parado
+        if: ${{ !contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo) }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-
+      - run: |
+          [ -f dados.zip ] && [ ! -f dados.zip.pedacos.json ] && [ "${{ contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo) }}" = "true" ] \
+            || python -m pipeline.etapas baixar "${{ needs.listar.outputs.mes }}" "${{ matrix.arquivo }}" dados.zip
+          mkdir -p work
+          python -m pipeline.etapas socios dados.zip basicos.txt "work/socios_${{ matrix.arquivo }}.csv.gz"
+      - name: Guardar o que já baixou
+        if: failure() && !contains(fromJson(needs.listar.outputs.grandes), matrix.arquivo)
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dados.zip
+            dados.zip.pedacos.json
+          key: rf-${{ needs.listar.outputs.mes }}-${{ matrix.arquivo }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v6
+        with: { name: "soc-${{ matrix.arquivo }}", path: work/, retention-days: 1 }
   simples:
     needs: [listar, basicos, partes]
     if: always() && needs.listar.result == 'success' && needs.listar.outputs.pular != 'true' && needs.partes.result != 'failure' && needs.partes.result != 'cancelled' && needs.basicos.result == 'success'
@@ -275,7 +325,8 @@ jobs:
         with: { name: simples, path: work/, retention-days: 1 }
 
   montar:
-    needs: [listar, empresas, simples]
+    needs: [listar, empresas, simples, socios]
+    if: always() && needs.listar.result == 'success' && needs.listar.outputs.pular != 'true' && needs.empresas.result == 'success' && needs.simples.result == 'success'
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -291,6 +342,9 @@ jobs:
         with: { pattern: "emp-*", path: work, merge-multiple: true }
       - uses: actions/download-artifact@v7
         with: { name: simples, path: work }
+      - uses: actions/download-artifact@v7
+        continue-on-error: true   # sem sócios, a tabela atual de sócios fica como está
+        with: { pattern: "soc-*", path: work, merge-multiple: true }
       - uses: actions/download-artifact@v7
         with: { name: mapa, path: work }
       - run: python -m pipeline.etapas montar work work/mapa.json "${{ needs.listar.outputs.mes }}" saida

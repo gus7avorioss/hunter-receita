@@ -214,3 +214,30 @@ class TestRegras(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TesteSocios(unittest.TestCase):
+    def test_socios_filtra_regiao_e_ordena(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            z = os.path.join(tmp, "Socios0.zip")
+            zip_csv(z, [["11111111", "2", "MARIA DA SILVA", "***123456**", "22", "20150310", "", "", "", "", "5"],
+                        ["11111111", "2", "JOAO PEREIRA", "***654321**", "49", "20100101", "", "", "", "", "6"],
+                        ["11111111", "1", "ALFA PARTICIPACOES LTDA", "12345678000199", "48", "20180101", "", "", "", "", "0"],
+                        ["99999999", "2", "FORA DA REGIAO", "***000000**", "49", "20100101", "", "", "", "", "4"]])
+            b = os.path.join(tmp, "basicos.txt"); open(b, "w").write("11111111\n22222222")
+            with redirect_stdout(io.StringIO()):
+                etapas.cmd_socios(z, b, os.path.join(tmp, "socios_Socios0.zip.csv.gz"))
+            linhas = list(etapas._gz_reader(os.path.join(tmp, "socios_Socios0.zip.csv.gz")))
+            self.assertEqual(len(linhas), 3)
+            self.assertNotIn("***", json.dumps(linhas))          # CPF mascarado não é guardado
+            achar = lambda p: [os.path.join(tmp, "socios_Socios0.zip.csv.gz")] if p.startswith("socios") else []
+            n = etapas._carga_socios(achar, [{"cnpj_basico": "11111111"}], tmp)
+            self.assertEqual(n, 3)
+            sql = open(os.path.join(tmp, "carga_socios_000.sql")).read()
+            self.assertIn("DELETE FROM socios", sql)
+            self.assertLess(sql.index("JOAO PEREIRA"), sql.index("MARIA DA SILVA"))   # sócio-administrador antes de sócio
+            self.assertIn("'Sócio-administrador'", sql)
+            self.assertEqual(etapas._carga_socios(lambda p: [], [{"cnpj_basico": "1"}], tmp + "/x"), 0)
+        finally:
+            shutil.rmtree(tmp)

@@ -7,6 +7,7 @@
   python -m pipeline.etapas basicos PASTA basicos.txt
   python -m pipeline.etapas empresas EmpresasN.zip basicos.txt saida.csv.gz
   python -m pipeline.etapas simples Simples.zip basicos.txt saida.csv.gz
+  python -m pipeline.etapas socios  SociosN.zip basicos.txt saida.csv.gz
   python -m pipeline.etapas montar  PASTA mapa.json MES PASTA_SAIDA
 
 As etapas "estab" e "empresas" rodam em paralelo, um arquivo por job, no GitHub Actions.
@@ -69,7 +70,7 @@ def cmd_listar():
             for n, (a, b) in enumerate(rf.partes(tam, limite)):
                 trechos.append({"arquivo": nome, "parte": f"{n:03d}", "inicio": a, "fim": b})
     print(json.dumps({"mes": mes, "estabelecimentos": grupo("estabelecimentos"),
-                      "empresas": grupo("empresas"), "simples": grupo("simples"),
+                      "empresas": grupo("empresas"), "simples": grupo("simples"), "socios": grupo("socios"),
                       "municipios": grupo("municipios"), "grandes": grandes, "partes": trechos}))
 
 
@@ -227,6 +228,57 @@ def cmd_simples(zip_simples, basicos_txt, saida):
     print(f"Simples: {n} empresas da região")
 
 
+# Quadro societário (sócios e administradores). O CPF vem mascarado pela Receita e não é guardado.
+QUALIFICACOES = {
+    "05": "Administrador", "08": "Conselheiro de administração", "10": "Diretor", "16": "Presidente", "17": "Procurador",
+    "22": "Sócio", "28": "Sócio-gerente", "31": "Sócio ostensivo", "37": "Sócio PJ no exterior", "38": "Sócio residente no exterior",
+    "47": "Sócio", "48": "Sócio pessoa jurídica", "49": "Sócio-administrador", "52": "Sócio com capital", "53": "Sócio sem capital",
+    "54": "Fundador", "59": "Produtor rural", "65": "Titular", "66": "Titular residente no exterior", "70": "Administrador",
+    "71": "Conselheiro de administração", "72": "Diretor", "73": "Presidente", "74": "Sócio-administrador", "75": "Fundador",
+    "78": "Titular pessoa jurídica", "79": "Titular pessoa jurídica",
+}
+# Quem costuma decidir aparece primeiro na ficha
+ORDEM_QUALIF = ["Presidente", "Sócio-administrador", "Administrador", "Diretor", "Titular", "Sócio-gerente", "Fundador",
+                "Conselheiro de administração", "Sócio", "Sócio com capital", "Procurador"]
+CAMPOS_SOCIO = ["cnpj_basico", "nome", "tipo", "qualificacao", "data_entrada"]
+
+
+def cmd_socios(zip_socios, basicos_txt, saida):
+    alvo = _ler_basicos(basicos_txt)
+    f, w = _gz_writer(saida, CAMPOS_SOCIO)
+    n = 0
+    for c in rf.linhas(zip_socios):
+        # layout: basico; identificador (1 PJ, 2 PF, 3 estrangeiro); nome; cpf/cnpj; qualificação; data de entrada; ...
+        if len(c) >= 6 and c[0] in alvo and c[2].strip():
+            q = c[4].strip().zfill(2)
+            w.writerow([c[0], c[2].strip()[:150], "PJ" if c[1] == "1" else "PF", QUALIFICACOES.get(q, "Sócio"), _iso(R.data_rf(c[5]))])
+            n += 1
+    f.close()
+    print(f"{os.path.basename(zip_socios)}: {n} sócios de empresas da região")
+
+
+def _carga_socios(pasta_glob, leads, saida, por_arquivo=8000):
+    """SQL dos sócios das empresas da lista. Só substitui a tabela se os arquivos de sócios vieram."""
+    arqs = pasta_glob("socios_*.csv.gz")
+    if not arqs:
+        return 0
+    basicos = {l["cnpj_basico"] for l in leads}
+    socios = [r for a in sorted(arqs) for r in _gz_reader(a) if r["cnpj_basico"] in basicos]
+    rank = lambda r: ORDEM_QUALIF.index(r["qualificacao"]) if r["qualificacao"] in ORDEM_QUALIF else 99
+    socios.sort(key=lambda r: (r["cnpj_basico"], rank(r), r["nome"]))
+    criar = ("CREATE TABLE IF NOT EXISTS socios (cnpj_basico TEXT NOT NULL, nome TEXT NOT NULL, tipo TEXT, qualificacao TEXT, "
+             "data_entrada TEXT, ordem INTEGER NOT NULL DEFAULT 0);\n"
+             "CREATE INDEX IF NOT EXISTS idx_socios_empresa ON socios (cnpj_basico);\n")
+    for i in range(0, max(len(socios), 1), por_arquivo):
+        with open(os.path.join(saida, f"carga_socios_{i // por_arquivo:03d}.sql"), "w") as f:
+            if i == 0:
+                f.write(criar + "DELETE FROM socios;\n")
+            for j, r in enumerate(socios[i:i + por_arquivo]):
+                f.write("INSERT INTO socios (cnpj_basico, nome, tipo, qualificacao, data_entrada, ordem) VALUES "
+                        f"({_sql(r['cnpj_basico'])},{_sql(r['nome'])},{_sql(r['tipo'])},{_sql(r['qualificacao'])},{_sql(r['data_entrada'])},{rank(r)});\n")
+    return len(socios)
+
+
 # ------------------------------------------------------------------ montar a lista final
 CAMPOS_LEAD = ["cnpj_basico", "cnpj", "razao_social", "nome_fantasia", "segmento", "subsegmento", "cnae",
                "municipio", "mesorregiao", "endereco", "bairro", "cep", "telefone1", "telefone2", "email",
@@ -317,6 +369,8 @@ def cmd_montar(pasta, mapa_json, mes, saida):
         w.writerow([l[k] for k in CAMPOS_LEAD])
     f.close()
     _gerar_sql(leads, mes, saida)
+    ns = _carga_socios(arqs, leads, saida)
+    print(f"Sócios e administradores: {ns}" if ns else "Sócios: arquivos não vieram, a tabela atual fica como está")
     _resumo(leads, fora, mes, saida)
     print(open(os.path.join(saida, "resumo.md")).read())
 
